@@ -1,0 +1,810 @@
+#!/usr/bin/env python3
+"""Isolated control harness for verifying the Jotly Kivy desktop app.
+
+Invocations are documented in .cursor/skills/verify-jotly/SKILL.md.
+The client talks to a long-lived isolated Jotly process over a Unix socket.
+Never point this harness at ~/.config/jotly.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import signal
+import socket
+import sqlite3
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+
+REPO_ROOT = Path(__file__).resolve().parents[4]
+SCRATCH_ROOT = Path("/tmp/jotly-verify")
+EVIDENCE_ROOT = Path("/tmp/jotly-verify-evidence")
+DEFAULT_USER_DATA = Path.home() / ".config" / "jotly"
+READY_TIMEOUT_S = 20
+CMD_TIMEOUT_S = 15
+
+
+def venv_python() -> str:
+    candidate = REPO_ROOT / ".venv" / "bin" / "python"
+    if candidate.is_file():
+        return str(candidate)
+    return sys.executable
+
+
+def running_in_project_venv() -> bool:
+    venv = REPO_ROOT / ".venv"
+    try:
+        return Path(sys.prefix).resolve() == venv.resolve()
+    except OSError:
+        return False
+
+
+def run_dir(run_id: str) -> Path:
+    return SCRATCH_ROOT / run_id
+
+
+def evidence_dir(run_id: str) -> Path:
+    return EVIDENCE_ROOT / run_id
+
+
+def sock_path(run_id: str) -> Path:
+    return run_dir(run_id) / "control.sock"
+
+
+def pid_path(run_id: str) -> Path:
+    return run_dir(run_id) / "pid"
+
+
+def state_path(run_id: str) -> Path:
+    return run_dir(run_id) / "state.json"
+
+
+def ready_path(run_id: str) -> Path:
+    return run_dir(run_id) / "ready.json"
+
+
+def die(message: str, code: int = 1) -> None:
+    print(message, file=sys.stderr)
+    raise SystemExit(code)
+
+
+def read_json(path: Path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def write_json(path: Path, payload) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+def load_state(run_id: str) -> dict:
+    path = state_path(run_id)
+    if not path.is_file():
+        die(f"no verification run {run_id!r}; launch first")
+    return read_json(path)
+
+
+def send_cmd(run_id: str, payload: dict, timeout: float = CMD_TIMEOUT_S) -> dict:
+    path = sock_path(run_id)
+    if not path.exists():
+        die(f"control socket missing for run {run_id!r}; is the instance up?")
+    data = (json.dumps(payload) + "\n").encode("utf-8")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        client.settimeout(timeout)
+        client.connect(str(path))
+        client.sendall(data)
+        chunks = []
+        while True:
+            chunk = client.recv(65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            if b"\n" in chunk:
+                break
+    raw = b"".join(chunks).decode("utf-8").strip()
+    if not raw:
+        die("empty response from Jotly harness")
+    reply = json.loads(raw)
+    if not reply.get("ok", False):
+        die(reply.get("error") or "harness command failed")
+    return reply
+
+
+def sqlite_fts5_ok() -> tuple[bool, str]:
+    try:
+        conn = sqlite3.connect(":memory:")
+        conn.execute("CREATE VIRTUAL TABLE t USING fts5(x)")
+        conn.close()
+        return True, "fts5 available"
+    except sqlite3.Error as exc:
+        return False, f"fts5 missing: {exc}"
+
+
+def display_ok() -> tuple[bool, str]:
+    display = os.environ.get("DISPLAY", "")
+    if display:
+        return True, f"DISPLAY={display}"
+    if Path("/usr/bin/Xvfb").is_file() or Path("/usr/bin/xvfb-run").is_file():
+        return True, "DISPLAY unset; Xvfb is available as a stand-in"
+    return False, "no DISPLAY and no Xvfb"
+
+
+def kivy_version() -> tuple[bool, str]:
+    os.environ.setdefault("KIVY_NO_ARGS", "1")
+    os.environ.setdefault("KIVY_LOG_LEVEL", "error")
+    try:
+        import kivy  # noqa: WPS433
+    except Exception as exc:  # pragma: no cover - environment probe
+        return False, f"kivy import failed: {exc}"
+    version = getattr(kivy, "__version__", "unknown")
+    if version != "2.3.0":
+        return False, f"kivy {version} (need 2.3.0)"
+    return True, f"kivy {version}"
+
+
+def cmd_doctor(args: argparse.Namespace) -> None:
+    checks = []
+    py_ok = sys.version_info >= (3, 12)
+    checks.append(("python", py_ok, sys.version.split()[0]))
+    k_ok, k_msg = kivy_version()
+    checks.append(("kivy", k_ok, k_msg))
+    f_ok, f_msg = sqlite_fts5_ok()
+    checks.append(("sqlite", f_ok, f_msg))
+    d_ok, d_msg = display_ok()
+    checks.append(("display", d_ok, d_msg))
+    main_ok = (REPO_ROOT / "main.py").is_file()
+    checks.append(("repo", main_ok, str(REPO_ROOT / "main.py")))
+    default_db = DEFAULT_USER_DATA / "jotly.db"
+    checks.append(
+        (
+            "isolation",
+            True,
+            f"default user data is {DEFAULT_USER_DATA} (db exists={default_db.exists()}); "
+            "verification must use /tmp/jotly-verify/<run-id>/data",
+        )
+    )
+
+    if args.run_id:
+        state = load_state(args.run_id)
+        pid = int(state["pid"])
+        alive = pid_alive(pid)
+        ready = ready_path(args.run_id).is_file()
+        data_dir = Path(state["data_dir"])
+        isolated = str(data_dir).startswith(str(SCRATCH_ROOT)) and data_dir != DEFAULT_USER_DATA
+        db_ok = (data_dir / "jotly.db").is_file()
+        checks.append(("process", alive, f"pid {pid} alive={alive}"))
+        checks.append(("ready", ready, str(ready_path(args.run_id))))
+        checks.append(("data_dir", isolated and db_ok, f"{data_dir} db={db_ok}"))
+        if alive and ready:
+            ui = send_cmd(args.run_id, {"op": "ui"})
+            home_ready = (
+                ui.get("screen") == "main"
+                and "Jotly" in ui.get("labels", [])
+                and "+ Note" in ui.get("buttons", [])
+            )
+            checks.append(("home", home_ready, f"screen={ui.get('screen')}"))
+
+    failed = [name for name, ok, _ in checks if not ok]
+    for name, ok, detail in checks:
+        print(f"{'PASS' if ok else 'FAIL'}  {name}: {detail}")
+    if failed:
+        die("doctor failed: " + ", ".join(failed))
+    print("doctor: healthy")
+
+
+def ensure_display() -> dict:
+    """Return stand-in metadata. Starts Xvfb only when DISPLAY is unset."""
+    info = {"display": os.environ.get("DISPLAY", ""), "xvfb_pid": None, "stand_in": False}
+    if info["display"]:
+        return info
+    xvfb = Path("/usr/bin/Xvfb")
+    if not xvfb.is_file():
+        die("DISPLAY is unset and Xvfb is not installed")
+    display = ":99"
+    log = SCRATCH_ROOT / "xvfb-99.log"
+    SCRATCH_ROOT.mkdir(parents=True, exist_ok=True)
+    proc = subprocess.Popen(
+        [str(xvfb), display, "-screen", "0", "1280x800x24", "-nolisten", "tcp"],
+        stdout=log.open("w"),
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+    time.sleep(0.4)
+    if proc.poll() is not None:
+        die(f"Xvfb failed to start; see {log}")
+    os.environ["DISPLAY"] = display
+    info.update({"display": display, "xvfb_pid": proc.pid, "stand_in": True})
+    return info
+
+
+def cmd_launch(args: argparse.Namespace) -> None:
+    run_id = args.run_id
+    scratch = run_dir(run_id)
+    evidence = evidence_dir(run_id)
+    if scratch.exists() and pid_path(run_id).is_file():
+        old = int(pid_path(run_id).read_text().strip() or "0")
+        if old and pid_alive(old):
+            die(f"run {run_id!r} is already running as pid {old}")
+    scratch.mkdir(parents=True, exist_ok=True)
+    data_dir = scratch / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    evidence.mkdir(parents=True, exist_ok=True)
+    (scratch / "logs").mkdir(exist_ok=True)
+
+    display_info = ensure_display()
+    env = os.environ.copy()
+    env["KIVY_NO_ARGS"] = "1"
+    env["LIBGL_ALWAYS_SOFTWARE"] = env.get("LIBGL_ALWAYS_SOFTWARE", "1")
+    # Do not set SDL_VIDEODRIVER=offscreen: on this stack it falls back to
+    # WindowX11 and Window.screenshot writes no pixels.
+    env.pop("SDL_VIDEODRIVER", None)
+    env["JOTLY_VERIFY_RUN_ID"] = run_id
+    env["JOTLY_VERIFY_DATA_DIR"] = str(data_dir)
+    env["JOTLY_VERIFY_EVIDENCE_DIR"] = str(evidence)
+    env["PYTHONPATH"] = str(REPO_ROOT) + os.pathsep + env.get("PYTHONPATH", "")
+
+    log_file = scratch / "logs" / "app.log"
+    proc = subprocess.Popen(
+        [venv_python(), str(Path(__file__).resolve()), "serve", "--run-id", run_id],
+        cwd=str(REPO_ROOT),
+        env=env,
+        stdout=log_file.open("w"),
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+    pid_path(run_id).write_text(str(proc.pid) + "\n", encoding="utf-8")
+    write_json(
+        state_path(run_id),
+        {
+            "run_id": run_id,
+            "pid": proc.pid,
+            "data_dir": str(data_dir),
+            "evidence_dir": str(evidence),
+            "scratch_dir": str(scratch),
+            "display": display_info["display"],
+            "xvfb_pid": display_info["xvfb_pid"],
+            "stand_in_xvfb": display_info["stand_in"],
+            "default_user_data": str(DEFAULT_USER_DATA),
+        },
+    )
+
+    deadline = time.time() + READY_TIMEOUT_S
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            die(f"Jotly exited during launch; see {log_file}")
+        if ready_path(run_id).is_file() and sock_path(run_id).exists():
+            ready = read_json(ready_path(run_id))
+            print(json.dumps({"ok": True, "ready": ready, "state": read_json(state_path(run_id))}, indent=2))
+            return
+        time.sleep(0.1)
+    die(f"Jotly did not become ready within {READY_TIMEOUT_S}s; see {log_file}")
+
+
+def cmd_cleanup(args: argparse.Namespace) -> None:
+    run_id = args.run_id
+    scratch = run_dir(run_id)
+    evidence = evidence_dir(run_id)
+    state = read_json(state_path(run_id)) if state_path(run_id).is_file() else {}
+    pid = int(state.get("pid") or (pid_path(run_id).read_text().strip() if pid_path(run_id).is_file() else 0) or 0)
+    if pid and pid_alive(pid):
+        try:
+            send_cmd(run_id, {"op": "stop"}, timeout=5)
+        except SystemExit:
+            pass
+        deadline = time.time() + 5
+        while time.time() < deadline and pid_alive(pid):
+            time.sleep(0.1)
+        if pid_alive(pid):
+            os.kill(pid, signal.SIGTERM)
+            time.sleep(0.3)
+        if pid_alive(pid):
+            os.kill(pid, signal.SIGKILL)
+    xvfb_pid = state.get("xvfb_pid")
+    if xvfb_pid and pid_alive(int(xvfb_pid)):
+        os.kill(int(xvfb_pid), signal.SIGTERM)
+
+    # Remove scratch state only. Evidence stays at EVIDENCE_ROOT/<run-id>/.
+    if scratch.exists():
+        for child in sorted(scratch.rglob("*"), reverse=True):
+            if child.is_file() or child.is_symlink():
+                child.unlink()
+            elif child.is_dir():
+                child.rmdir()
+        scratch.rmdir()
+
+    remaining = sorted(p.name for p in evidence.glob("*")) if evidence.exists() else []
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "stopped_pid": pid or None,
+                "scratch_removed": not scratch.exists(),
+                "evidence_dir": str(evidence),
+                "evidence_files": remaining,
+            },
+            indent=2,
+        )
+    )
+
+
+def client_op(args: argparse.Namespace, payload: dict) -> None:
+    reply = send_cmd(args.run_id, payload)
+    print(json.dumps(reply, indent=2, sort_keys=True))
+
+
+def cmd_press(args: argparse.Namespace) -> None:
+    client_op(args, {"op": "press", "text": args.text, "contains": args.contains})
+
+
+def cmd_fill(args: argparse.Namespace) -> None:
+    client_op(
+        args,
+        {
+            "op": "fill",
+            "hint": args.hint,
+            "role": args.role,
+            "value": args.value,
+        },
+    )
+
+
+def cmd_wait(args: argparse.Namespace) -> None:
+    client_op(
+        args,
+        {
+            "op": "wait",
+            "screen": args.screen,
+            "text": args.text,
+            "popup": args.popup,
+            "timeout": args.timeout,
+        },
+    )
+
+
+def cmd_ui(args: argparse.Namespace) -> None:
+    client_op(args, {"op": "ui"})
+
+
+def cmd_screenshot(args: argparse.Namespace) -> None:
+    path = Path(args.path)
+    if not path.is_absolute():
+        path = evidence_dir(args.run_id) / path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    client_op(args, {"op": "screenshot", "path": str(path)})
+
+
+def cmd_dump_db(args: argparse.Namespace) -> None:
+    path = Path(args.path) if args.path else evidence_dir(args.run_id) / "db.json"
+    if not path.is_absolute():
+        path = evidence_dir(args.run_id) / path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    client_op(args, {"op": "dump_db", "path": str(path)})
+
+
+def cmd_drive_notes(args: argparse.Namespace) -> None:
+    """Drive the notes feature the way a user would, writing proof artifacts."""
+    run_id = args.run_id
+    title = args.title
+    body = args.body
+    send_cmd(run_id, {"op": "screenshot", "path": str(evidence_dir(run_id) / "notes-01-home-before.png")})
+    send_cmd(run_id, {"op": "press", "text": "+ Note"})
+    send_cmd(run_id, {"op": "wait", "screen": "note_editor", "timeout": 5})
+    send_cmd(run_id, {"op": "fill", "role": "title", "value": title})
+    send_cmd(run_id, {"op": "fill", "role": "body", "value": body})
+    send_cmd(run_id, {"op": "press", "text": "Save"})
+    send_cmd(run_id, {"op": "wait", "text": "Saved", "timeout": 5})
+    send_cmd(run_id, {"op": "screenshot", "path": str(evidence_dir(run_id) / "notes-02-editor-saved.png")})
+    send_cmd(run_id, {"op": "press", "text": "← Back"})
+    send_cmd(run_id, {"op": "wait", "screen": "main", "timeout": 5})
+    send_cmd(run_id, {"op": "wait", "text": title, "timeout": 5})
+    ui = send_cmd(run_id, {"op": "ui"})
+    send_cmd(run_id, {"op": "screenshot", "path": str(evidence_dir(run_id) / "notes-03-home-after.png")})
+    dump = send_cmd(run_id, {"op": "dump_db", "path": str(evidence_dir(run_id) / "notes-db.json")})
+    titles = [row["title"] for row in dump.get("notes", [])]
+    if title not in titles:
+        die(f"notes proof failed: {title!r} missing from sqlite; have {titles}")
+    visible = any(title in item for item in ui.get("buttons", []) + ui.get("labels", []))
+    if not visible:
+        die(f"notes proof failed: {title!r} not visible on Home")
+    proof = {
+        "ok": True,
+        "feature": "notes",
+        "title": title,
+        "body": body,
+        "ui": ui,
+        "db_titles": titles,
+        "evidence_dir": str(evidence_dir(run_id)),
+    }
+    write_json(evidence_dir(run_id) / "notes-proof.json", proof)
+    print(json.dumps(proof, indent=2, sort_keys=True))
+
+
+# ---------------------------------------------------------------------------
+# Server (runs inside the isolated Kivy process)
+# ---------------------------------------------------------------------------
+
+def serve(run_id: str) -> None:
+    os.environ.setdefault("KIVY_NO_ARGS", "1")
+    sys.path.insert(0, str(REPO_ROOT))
+
+    data_dir = Path(os.environ["JOTLY_VERIFY_DATA_DIR"])
+    evidence = Path(os.environ["JOTLY_VERIFY_EVIDENCE_DIR"])
+    data_dir.mkdir(parents=True, exist_ok=True)
+    evidence.mkdir(parents=True, exist_ok=True)
+
+    from kivy.base import EventLoop
+    from kivy.clock import Clock
+    from kivy.core.window import Window
+    from kivy.uix.button import Button
+    from kivy.uix.label import Label
+    from kivy.uix.modalview import ModalView
+    from kivy.uix.textinput import TextInput
+
+    from main import JotlyApp
+
+    class IsolatedJotlyApp(JotlyApp):
+        @property
+        def user_data_dir(self):
+            return str(data_dir)
+
+    app = IsolatedJotlyApp()
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock = sock_path(run_id)
+    if sock.exists():
+        sock.unlink()
+    server.bind(str(sock))
+    server.listen(8)
+    server.setblocking(False)
+
+    def idle(frames: int = 8) -> None:
+        for _ in range(frames):
+            EventLoop.idle()
+
+    def walk(widget, acc=None):
+        if acc is None:
+            acc = []
+        acc.append(widget)
+        for child in getattr(widget, "children", []) or []:
+            walk(child, acc)
+        return acc
+
+    def all_widgets():
+        widgets = []
+        if app.root is not None:
+            walk(app.root, widgets)
+        if Window is not None:
+            for child in list(Window.children):
+                walk(child, widgets)
+        # de-dupe by identity while preserving order
+        seen = set()
+        unique = []
+        for widget in widgets:
+            ident = id(widget)
+            if ident in seen:
+                continue
+            seen.add(ident)
+            unique.append(widget)
+        return unique
+
+    def button_texts():
+        return [w.text for w in all_widgets() if isinstance(w, Button) and w.text]
+
+    def label_texts():
+        texts = []
+        for widget in all_widgets():
+            if isinstance(widget, Label) and widget.text:
+                texts.append(widget.text)
+        return texts
+
+    def popup_titles():
+        titles = []
+        if Window is None:
+            return titles
+        for child in Window.children:
+            if isinstance(child, ModalView):
+                titles.append(getattr(child, "title", "") or "")
+        return titles
+
+    def current_screen():
+        return getattr(app.root, "current", None)
+
+    def ui_snapshot():
+        return {
+            "ok": True,
+            "screen": current_screen(),
+            "buttons": button_texts(),
+            "labels": label_texts(),
+            "popups": popup_titles(),
+            "data_dir": str(data_dir),
+            "db_path": str(data_dir / "jotly.db"),
+        }
+
+    def find_button(text=None, contains=False):
+        matches = []
+        for widget in all_widgets():
+            if not isinstance(widget, Button) or not widget.text:
+                continue
+            if text is None:
+                continue
+            if contains:
+                if text in widget.text:
+                    matches.append(widget)
+            elif widget.text == text:
+                matches.append(widget)
+        if not matches and text and not contains:
+            for widget in all_widgets():
+                if isinstance(widget, Button) and widget.text and text in widget.text:
+                    matches.append(widget)
+        if not matches:
+            raise RuntimeError(f"no button matching {text!r}; buttons={button_texts()}")
+        return matches[0]
+
+    def tap(widget) -> None:
+        from kivy.tests.common import UnitTestTouch
+
+        idle(4)
+        center = widget.to_window(*widget.center)
+        touch = UnitTestTouch(*center)
+        touch.touch_down()
+        touch.touch_up()
+        idle(10)
+
+    def fill_input(role=None, hint=None, value="") -> None:
+        target = None
+        if role == "title":
+            target = app.root.get_screen("note_editor").title_input
+        elif role == "body":
+            target = app.root.get_screen("note_editor").editor.text_input
+        elif role == "search":
+            target = app.root.get_screen("main").search_input
+        elif role == "task_title":
+            target = app.root.get_screen("task_editor").title_input
+        elif role == "task_body":
+            target = app.root.get_screen("task_editor").desc_input
+        elif role == "popup" or hint:
+            for widget in all_widgets():
+                if isinstance(widget, TextInput) and (hint is None or widget.hint_text == hint):
+                    # Prefer a focused / popup field when role is popup.
+                    target = widget
+                    if role == "popup":
+                        break
+        if target is None:
+            raise RuntimeError(f"no text input for role={role!r} hint={hint!r}")
+        target.text = value
+        idle(6)
+
+    def wait_for(screen=None, text=None, popup=None, timeout=5.0) -> None:
+        deadline = time.time() + float(timeout or 5)
+        while time.time() < deadline:
+            idle(3)
+            if screen and current_screen() != screen:
+                time.sleep(0.05)
+                continue
+            if popup and popup not in popup_titles():
+                time.sleep(0.05)
+                continue
+            if text:
+                haystack = button_texts() + label_texts()
+                if not any(text in item for item in haystack):
+                    time.sleep(0.05)
+                    continue
+            return
+        raise RuntimeError(
+            f"wait failed screen={screen!r} text={text!r} popup={popup!r} "
+            f"now={ui_snapshot()}"
+        )
+
+    def screenshot(path: str) -> str:
+        idle(6)
+        dest = Path(path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        # export_to_png writes the requested filename; Window.screenshot
+        # always injects a {:04d} counter into the name.
+        app.root.export_to_png(str(dest))
+        if not dest.is_file():
+            raise RuntimeError(f"screenshot was not written: {dest}")
+        return str(dest)
+
+    def dump_db(path: str) -> dict:
+        db_path = data_dir / "jotly.db"
+        conn = sqlite3.connect(str(db_path))
+        conn.row_factory = sqlite3.Row
+
+        def rows(sql):
+            return [dict(row) for row in conn.execute(sql)]
+
+        payload = {
+            "db_path": str(db_path),
+            "notes": rows("SELECT id, title, content, folder_id FROM notes ORDER BY id"),
+            "tasks": rows(
+                "SELECT id, title, completed, starred, due_date, folder_id FROM tasks ORDER BY id"
+            ),
+            "folders": rows("SELECT id, name, parent_id FROM folders ORDER BY id"),
+            "tags": rows("SELECT id, name FROM tags ORDER BY id"),
+        }
+        conn.close()
+        write_json(Path(path), payload)
+        payload["ok"] = True
+        payload["path"] = path
+        return payload
+
+    def mark_ready(_dt) -> None:
+        idle(8)
+        snap = ui_snapshot()
+        db_ready = (data_dir / "jotly.db").is_file()
+        home_ready = (
+            snap["screen"] == "main"
+            and "Jotly" in snap["labels"]
+            and "+ Note" in snap["buttons"]
+            and "+ Task" in snap["buttons"]
+            and "+ Folder" in snap["buttons"]
+            and db_ready
+        )
+        if not home_ready:
+            Clock.schedule_once(mark_ready, 0.1)
+            return
+        write_json(
+            ready_path(run_id),
+            {
+                "ok": True,
+                "screen": snap["screen"],
+                "data_dir": str(data_dir),
+                "db_path": str(data_dir / "jotly.db"),
+                "buttons": snap["buttons"],
+            },
+        )
+
+    def handle(payload: dict) -> dict:
+        op = payload.get("op")
+        if op == "ui":
+            idle(4)
+            return ui_snapshot()
+        if op == "press":
+            widget = find_button(payload.get("text"), contains=bool(payload.get("contains")))
+            tap(widget)
+            return ui_snapshot()
+        if op == "fill":
+            fill_input(role=payload.get("role"), hint=payload.get("hint"), value=payload.get("value") or "")
+            return ui_snapshot()
+        if op == "wait":
+            wait_for(
+                screen=payload.get("screen"),
+                text=payload.get("text"),
+                popup=payload.get("popup"),
+                timeout=payload.get("timeout") or 5,
+            )
+            return ui_snapshot()
+        if op == "screenshot":
+            path = screenshot(payload["path"])
+            snap = ui_snapshot()
+            snap["path"] = path
+            snap["bytes"] = Path(path).stat().st_size
+            return snap
+        if op == "dump_db":
+            return dump_db(payload["path"])
+        if op == "stop":
+            Clock.schedule_once(lambda _dt: app.stop(), 0)
+            return {"ok": True, "stopping": True}
+        raise RuntimeError(f"unknown op {op!r}")
+
+    def poll_socket(_dt) -> None:
+        try:
+            conn, _addr = server.accept()
+        except BlockingIOError:
+            return
+        with conn:
+            conn.settimeout(CMD_TIMEOUT_S)
+            raw = b""
+            while b"\n" not in raw:
+                chunk = conn.recv(65536)
+                if not chunk:
+                    break
+                raw += chunk
+            try:
+                payload = json.loads(raw.decode("utf-8") or "{}")
+                reply = handle(payload)
+            except Exception as exc:
+                reply = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+            conn.sendall((json.dumps(reply) + "\n").encode("utf-8"))
+
+    Clock.schedule_once(mark_ready, 0.2)
+    Clock.schedule_interval(poll_socket, 0.05)
+    app.run()
+    try:
+        server.close()
+    finally:
+        if sock.exists():
+            sock.unlink()
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Drive an isolated Jotly instance")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    doctor = sub.add_parser("doctor", help="Read-only health check")
+    doctor.add_argument("--run-id")
+    doctor.set_defaults(func=cmd_doctor)
+
+    launch = sub.add_parser("launch", help="Start an isolated Jotly instance")
+    launch.add_argument("--run-id", required=True)
+    launch.set_defaults(func=cmd_launch)
+
+    cleanup = sub.add_parser("cleanup", help="Stop the run and delete scratch state")
+    cleanup.add_argument("--run-id", required=True)
+    cleanup.set_defaults(func=cmd_cleanup)
+
+    serve_p = sub.add_parser("serve", help=argparse.SUPPRESS)
+    serve_p.add_argument("--run-id", required=True)
+    serve_p.set_defaults(func=lambda args: serve(args.run_id))
+
+    press = sub.add_parser("press", help="Tap a button by visible text")
+    press.add_argument("--run-id", required=True)
+    press.add_argument("--text", required=True)
+    press.add_argument("--contains", action="store_true")
+    press.set_defaults(func=cmd_press)
+
+    fill = sub.add_parser("fill", help="Fill a text field")
+    fill.add_argument("--run-id", required=True)
+    fill.add_argument("--value", required=True)
+    fill.add_argument("--role", choices=["title", "body", "search", "task_title", "task_body", "popup"])
+    fill.add_argument("--hint")
+    fill.set_defaults(func=cmd_fill)
+
+    wait = sub.add_parser("wait", help="Wait for screen, popup, or visible text")
+    wait.add_argument("--run-id", required=True)
+    wait.add_argument("--screen")
+    wait.add_argument("--text")
+    wait.add_argument("--popup")
+    wait.add_argument("--timeout", type=float, default=5)
+    wait.set_defaults(func=cmd_wait)
+
+    ui = sub.add_parser("ui", help="Dump current screen, buttons, and labels")
+    ui.add_argument("--run-id", required=True)
+    ui.set_defaults(func=cmd_ui)
+
+    shot = sub.add_parser("screenshot", help="Save a PNG of the current window")
+    shot.add_argument("--run-id", required=True)
+    shot.add_argument("--path", required=True)
+    shot.set_defaults(func=cmd_screenshot)
+
+    dump = sub.add_parser("dump-db", help="Write isolated sqlite rows as JSON")
+    dump.add_argument("--run-id", required=True)
+    dump.add_argument("--path")
+    dump.set_defaults(func=cmd_dump_db)
+
+    notes = sub.add_parser("drive-notes", help="Create and persist a note through the UI")
+    notes.add_argument("--run-id", required=True)
+    notes.add_argument("--title", default="Release checklist")
+    notes.add_argument("--body", default="Tag and publish")
+    notes.set_defaults(func=cmd_drive_notes)
+
+    return parser
+
+
+def main() -> None:
+    # Re-exec into the project venv so Kivy is importable. Compare sys.prefix,
+    # not resolved executable paths: .venv/bin/python is often a symlink to
+    # the system interpreter.
+    if sys.argv[1:2] != ["serve"] and (REPO_ROOT / ".venv" / "bin" / "python").is_file():
+        if not running_in_project_venv():
+            wanted = venv_python()
+            os.execv(wanted, [wanted, *sys.argv])
+    parser = build_parser()
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()
